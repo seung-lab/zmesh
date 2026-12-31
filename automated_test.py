@@ -425,6 +425,65 @@ def test_vertex_ccl_chain():
   ccls = zmesh.vertex_connected_components(mesh)
   assert len(ccls) == 1
 
+def _two_cubes_mesh():
+  labels = np.zeros((11,17,19), dtype=np.uint32)
+  labels[1:4, 1:4, 1:4] = 1
+  labels[6:9, 6:9, 6:9] = 1
+  mesher = zmesh.Mesher((1,1,1))
+  mesher.mesh(labels)
+  return mesher.get(1, normals=False)
+
+def test_compute_normals_meshobj_uses_all_faces():
+  mesh = _two_cubes_mesh()
+  expected = zmesh.compute_normals(
+    zmesh.Mesh(mesh.vertices.copy(), mesh.faces.copy(), None)
+  ).normals
+
+  meshobj = {
+    "points": mesh.vertices.ravel().tolist(),
+    "faces": mesh.faces.ravel().tolist(),
+  }
+  normals = zmesh.compute_normals_meshobj(meshobj)["normals"]
+
+  assert not np.any(np.isnan(normals))
+  assert np.allclose(normals, expected)
+
+def test_fortran_order_faces():
+  mesh = _two_cubes_mesh()
+  fmesh = zmesh.Mesh(mesh.vertices.copy(), np.asfortranarray(mesh.faces), None)
+  assert not fmesh.faces.flags.c_contiguous
+
+  assert len(zmesh.vertex_connected_components(fmesh)) == 2
+  assert len(zmesh.face_connected_components(fmesh)) == 2
+
+  chunks = zmesh.chunk_mesh(mesh, [5,5,5])
+  fchunks = zmesh.chunk_mesh(fmesh, [5,5,5])
+  assert chunks.keys() == fchunks.keys()
+  for key in chunks:
+    assert chunks[key] == fchunks[key]
+
+def test_out_of_range_face_index():
+  vertices = np.zeros((3,3), dtype=np.float32)
+  faces = np.array([[0, 1, 50_000_000]], dtype=np.uint32)
+
+  with pytest.raises(ValueError):
+    zmesh.compute_normals(zmesh.Mesh(vertices, faces, None))
+
+  with pytest.raises(ValueError):
+    zmesh.compute_normals_meshobj({
+      "points": vertices.ravel().tolist(),
+      "faces": faces.ravel().tolist(),
+    })
+
+  with pytest.raises(ValueError):
+    zmesh.chunk_mesh(zmesh.Mesh(vertices, faces, None), [.5,.5,.5])
+
+  with pytest.raises(ValueError):
+    zmesh.vertex_connected_components(zmesh.Mesh(vertices, faces, None))
+
+  with pytest.raises(ValueError):
+    zmesh.face_connected_components(zmesh.Mesh(vertices, faces, None))
+
 def test_face_ccl_chain():
   vertices = [
     [0,0,0],

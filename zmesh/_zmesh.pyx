@@ -135,6 +135,12 @@ def load_obj(filename:str) -> Mesh:
   m.load_obj(filename.encode("utf8"))
   return cpp_meshobj_to_mesh(m)
 
+def _check_face_indices(faces, num_vertices):
+  if faces.size and np.max(faces) >= num_vertices:
+    raise ValueError(
+      f"Face index {np.max(faces)} out of range for {num_vertices} vertices."
+    )
+
 @cython.binding(True)
 def compute_normals(mesh:Mesh) -> Mesh:
   """
@@ -143,6 +149,7 @@ def compute_normals(mesh:Mesh) -> Mesh:
   cdef unsigned int Nv = mesh.vertices.shape[0]
   cdef cnp.ndarray[float, ndim=2] verts = mesh.vertices
   cdef cnp.ndarray[unsigned int, ndim=2] faces = mesh.faces
+  _check_face_indices(mesh.faces, Nv)
 
   cdef vector[float] normals = compute_vertex_normals_from_faces(
     &verts[0,0], Nv,
@@ -157,9 +164,10 @@ def compute_normals_meshobj(mesh:dict) -> Mesh:
   Returns: Mesh with normals computed
   """
   cdef unsigned int Nv = len(mesh["points"]) // 3
-  cdef unsigned int Nf = len(mesh["faces"]) // 3
   cdef cnp.ndarray[float] verts = np.array(mesh["points"], dtype=np.float32)
   cdef cnp.ndarray[unsigned int] faces = np.array(mesh["faces"], dtype=np.uint32)
+  cdef unsigned int Nf = faces.size
+  _check_face_indices(faces, Nv)
 
   cdef vector[float] normals = compute_vertex_normals_from_faces(
     &verts[0], Nv,
@@ -279,11 +287,9 @@ def chunk_mesh(
   """
   Cut a mesh into a regular grid of meshes.
   """
-  vert_order = 'C' if mesh.vertices.flags.c_contiguous else 'F'
-  face_order = 'C' if mesh.faces.flags.c_contiguous else 'F'
-
-  cdef cnp.ndarray[float] vertices = mesh.vertices.reshape([mesh.vertices.size], order=vert_order)
-  cdef cnp.ndarray[unsigned int] faces = mesh.faces.reshape([mesh.faces.size], order=face_order)
+  cdef cnp.ndarray[float] vertices = mesh.vertices.reshape([mesh.vertices.size], order='C')
+  cdef cnp.ndarray[unsigned int] faces = mesh.faces.reshape([mesh.faces.size], order='C')
+  _check_face_indices(faces, mesh.vertices.shape[0])
 
   if vertices.size % 3 != 0:
     raise ValueError(f"Invalid vertex array. Must be a multiple of 3. Got: {vertices.size}")
@@ -337,10 +343,10 @@ def vertex_connected_components(mesh:Mesh) -> list[Mesh]:
   if mesh.empty():
     return []
 
-  face_order = 'C' if mesh.faces.flags.c_contiguous else 'F'
   cdef cnp.ndarray[uint64_t] faces = mesh.faces.reshape(
-    [mesh.faces.size], order=face_order
+    [mesh.faces.size], order='C'
   ).astype(np.uint64, copy=False)
+  _check_face_indices(faces, mesh.vertices.shape[0])
 
   cdef uint64_t Nv = mesh.vertices.shape[0]
 
@@ -382,10 +388,10 @@ def face_connected_components(mesh:Mesh) -> list[Mesh]:
   if mesh.empty():
     return []
 
-  face_order = 'C' if mesh.faces.flags.c_contiguous else 'F'
   cdef cnp.ndarray[uint64_t] faces = mesh.faces.reshape(
-    [mesh.faces.size], order=face_order
+    [mesh.faces.size], order='C'
   ).astype(np.uint64, copy=False)
+  _check_face_indices(faces, mesh.vertices.shape[0])
 
   cdef vector[vector[uint64_t]] face_masks = face_connected_components_mask(
     <uint64_t*>&faces[0], mesh.faces.shape[0]
@@ -636,8 +642,6 @@ class Mesher:
     if mesh.empty():
       return Mesh()
 
-    mesher = new CMesher[uint64_t, uint64_t, float]((1,1,1))
-
     cdef size_t ti = 0
     cdef size_t vi = 0
     cdef uint64_t vert = 0
@@ -663,20 +667,24 @@ class Mesher:
       )
 
     cdef size_t Nv = triangles.shape[0]
+    cdef MeshObject result
 
-    for ti in range(Nv):
-      for vi in range(3):
-        packed_triangles[ti, vi] = mesher.pack_coords(
-          <uint64_t>triangles[ti, vi, 0], <uint64_t>triangles[ti, vi, 1], <uint64_t>triangles[ti, vi, 2]
-        )
-    del triangles
+    mesher = new CMesher[uint64_t, uint64_t, float]((1,1,1))
+    try:
+      for ti in range(Nv):
+        for vi in range(3):
+          packed_triangles[ti, vi] = mesher.pack_coords(
+            <uint64_t>triangles[ti, vi, 0], <uint64_t>triangles[ti, vi, 1], <uint64_t>triangles[ti, vi, 2]
+          )
+      del triangles
 
-    cdef MeshObject result = mesher.simplify_points(
-      <uint64_t*>&packed_triangles[0,0], Nv, 
-      <bool>compute_normals, reduction_factor, 
-      max_error, min_error
-    )
-    del mesher
+      result = mesher.simplify_points(
+        <uint64_t*>&packed_triangles[0,0], Nv, 
+        <bool>compute_normals, reduction_factor, 
+        max_error, min_error
+      )
+    finally:
+      del mesher
 
     simplified_mesh = cpp_meshobj_to_mesh(result)
 
